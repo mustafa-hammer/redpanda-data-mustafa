@@ -219,3 +219,6 @@ __marimo__/
 
 # Claude Code — personal/machine-local settings (shared skills are committed)
 .claude/settings.local.json
+
+# macOS
+.DS_Store

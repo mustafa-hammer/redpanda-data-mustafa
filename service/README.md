@@ -1,15 +1,20 @@
-# service — reasoning worker
+# service — reasoning worker + serve
 
 Consumes the `quakes.filtered` topic, reasons over each event, and UPSERTs the result into the
-Postgres `briefs` table (flipping `status` → `briefed`).
+Postgres `briefs` table (flipping `status` → `briefed`). A separate read-only FastAPI process serves
+the results.
 
 - `worker.py` — the consumer loop. Manual offset commit **after** the DB write, so a crash
   reprocesses rather than drops (at-least-once; the UPSERT is idempotent).
-- `reason.py` — `reason(event) -> RiskBrief`. **Stub for now** (`brief="(stub)"`); the real
-  route → fetch → LLM → parse → fallback → branch loop lands next.
+- `reason.py` — `reason(event) -> (RiskBrief, status)`: the route → fetch nearby → LLM → parse →
+  fallback → confidence-branch loop. Degrades to a template brief (`unclassified`) on unparseable
+  output rather than crashing; routes valid-but-low-confidence briefs to `needs_review`.
+- `serve.py` — read-only FastAPI: `GET /briefs`, `GET /briefs/{id}`, and an HTML index at `/`.
+  Holds no API key and no broker connection, so it's read-only by construction.
 - `models.py` — `RiskBrief`, the Pydantic validation boundary for model output.
 - `db.py` — the idempotent UPSERT (writes model columns + `status='briefed'`; race-safe with
   Connect's event-only sink).
+- `test_reason.py` — offline guard on the parse → fallback → confidence branch (no key/network/DB).
 
 Runs as the `service` container (see the root `docker-compose.yml`); build with
 `docker compose build service`. Config via env: `REDPANDA_BROKERS`, `QUAKES_TOPIC`,
@@ -32,6 +37,3 @@ Then point your editor at the interpreter `service/.venv/bin/python`:
 
 `requirements.txt` is the single source of truth — the Docker image installs the same file, so the
 venv matches what actually runs. Re-run `uv pip install -r requirements.txt` after changing it.
-
-TODO: real reasoning (fetch the detail URL + prior nearby events, call the model, parse/validate,
-fall back, branch on confidence) and the read-only serve API.
