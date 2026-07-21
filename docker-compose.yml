@@ -1,0 +1,151 @@
+# USGS earthquake reasoning pipeline — local stack.
+# Redpanda (broker) + Console, Redpanda Connect (ingest → filter → enrich → topic + Postgres),
+# Postgres (the briefs store), and the Python reasoning worker. Healthchecks + depends_on gate
+# startup so `docker compose up` doesn't race the broker/DB.
+# LLM provider is hosted Anthropic — there is deliberately no ollama container.
+
+name: quakes
+
+services:
+  # --- Broker: single-node Redpanda in dev-container mode -------------------------------------
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.12
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --default-log-level=info
+      # Two listeners: "internal" for in-network containers, "external" for the host (rpk/tools).
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      # Dev-only: let the Connect output create quakes.filtered on first produce, no manual step.
+      # `--set` must be its own token (rpk consumes the next arg as the value).
+      - --set
+      - redpanda.auto_create_topics_enabled=true
+    ports:
+      - "19092:19092" # external Kafka API, for host-side `rpk`
+      - "9644:9644"   # admin API
+    healthcheck:
+      # Cluster reports healthy only once the node is up and the controller is ready — this is the
+      # gate everything else waits on, so we don't race the broker on `docker compose up`.
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks: [quakes]
+
+  # --- Console: web UI for topics/consumers (debugging convenience) --------------------------
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v3.8.0
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "8080:8080"
+    networks: [quakes]
+
+  # --- Connect: the plumbing. Polls USGS all_hour.geojson → filters sub-threshold/non-earthquake
+  # → dedupes → reshapes (epoch-ms → ISO) → validates → fans valid events out to the quakes.filtered
+  # topic AND an UPSERT into Postgres (bad records → quakes.rejected). Config: connect/. ------------
+  connect:
+    image: docker.redpanda.com/redpandadata/connect:4.100.0
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy # it now UPSERTs events into Postgres
+    command: ["run", "/connect/connect.yaml"]
+    environment:
+      REDPANDA_BROKERS: ${REDPANDA_BROKERS:-redpanda:9092}
+      MAG_THRESHOLD: ${MAG_THRESHOLD:-2.5}
+      POLL_INTERVAL: ${POLL_INTERVAL:-15m}
+      USGS_FEED_URL: ${USGS_FEED_URL:-https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_hour.geojson}
+      USGS_USER_AGENT: ${USGS_USER_AGENT:-redpanda-takehome/0.1 (contact@example.com)}
+      # Go pq driver defaults to sslmode=require, which fails against the local container.
+      POSTGRES_DSN: postgres://${POSTGRES_USER:-quakes}:${POSTGRES_PASSWORD:-quakes}@postgres:5432/${POSTGRES_DB:-quakes}?sslmode=disable
+    volumes:
+      - ./connect:/connect:ro
+    networks: [quakes]
+
+  # --- Postgres: the store. `briefs` table (db/schema.sql) holds one row per event; Connect
+  # UPSERTs event fields, the reasoning worker will fill the model columns later. ------------------
+  postgres:
+    image: postgres:16.14
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-quakes}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quakes}
+      POSTGRES_DB: ${POSTGRES_DB:-quakes}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Files here run once on first init of an empty data dir (down -v to re-run after edits).
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-quakes} -d ${POSTGRES_DB:-quakes}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks: [quakes]
+
+  # --- Reasoning worker (Python). Consumes quakes.filtered; routes each event (cheap ones are
+  # skipped), calls the Anthropic API to attribute it natural vs. human-induced, validates the model
+  # output at a Pydantic boundary (falls back on garbage), and UPSERTs the brief into Postgres with an
+  # outcome status (briefed | needs_review | unclassified | skipped). TODO: read-only serve API. -----
+  service:
+    build: ./service
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-4-8}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://quakes:quakes@postgres:5432/quakes}
+      REDPANDA_BROKERS: ${REDPANDA_BROKERS:-redpanda:9092}
+      QUAKES_TOPIC: ${QUAKES_TOPIC:-quakes.filtered}
+      CONSUMER_GROUP: ${CONSUMER_GROUP:-quake-reasoner}
+      # Routing: an event earns an LLM call only if it clears the magnitude bar OR sits in an active
+      # nearby cluster; the rest are marked 'skipped' (cost control in code, above the Connect filter).
+      REASON_MAG_THRESHOLD: ${REASON_MAG_THRESHOLD:-2.5}
+      CLUSTER_RADIUS_KM: ${CLUSTER_RADIUS_KM:-100}
+      CLUSTER_DAYS: ${CLUSTER_DAYS:-30}
+      CLUSTER_MIN: ${CLUSTER_MIN:-3}
+      # Model call + parse/repair loop, and the low-confidence -> needs_review cutoff.
+      REASON_MAX_TOKENS: ${REASON_MAX_TOKENS:-2048}
+      REASON_MAX_ATTEMPTS: ${REASON_MAX_ATTEMPTS:-3}
+      REASON_PARSE_ATTEMPTS: ${REASON_PARSE_ATTEMPTS:-2}
+      REASON_CONFIDENCE_THRESHOLD: ${REASON_CONFIDENCE_THRESHOLD:-0.5}
+    restart: unless-stopped # a transient DB/broker blip crashes the worker; recover and reprocess
+    networks: [quakes]
+
+  # --- Serve (Python / FastAPI). Read-only view of the briefs store: GET /briefs, /briefs/{id}, and
+  # a bare HTML index. Same image as the worker, different command. Gets DATABASE_URL plus
+  # ANTHROPIC_MODEL (display only, shown on the page) — but NO ANTHROPIC_API_KEY and no broker, so the
+  # read path still cannot call the model or touch Kafka. ------------------------------------------
+  serve:
+    build: ./service
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["uvicorn", "serve:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://quakes:quakes@postgres:5432/quakes}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-4-8} # label for the UI, not a credential
+    ports:
+      - "8000:8000" # http://localhost:8000/briefs
+    restart: unless-stopped
+    networks: [quakes]
+
+volumes:
+  pgdata:
+
+networks:
+  quakes:
+    driver: bridge

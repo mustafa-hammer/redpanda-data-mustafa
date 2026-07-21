@@ -1,0 +1,7 @@
+anthropic==0.117.0
+confluent-kafka==2.6.1
+fastapi==0.139.2
+psycopg[binary]==3.2.3
+pydantic==2.9.2
+pytest==9.1.1  # test-only (service/test_reason.py); kept here to avoid a second requirements file
+uvicorn==0.51.0

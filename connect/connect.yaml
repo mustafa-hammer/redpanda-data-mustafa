@@ -1,0 +1,181 @@
+# USGS earthquake ingest: poll the hourly feed, drop noise, reshape to a clean schema (epoch-ms → ISO
+# so a downstream TIMESTAMPTZ column accepts it), dedupe re-polls, enrich each event from its detail
+# URL, validate against a data contract, and fan out to the quakes.filtered topic + a Postgres row.
+# No model here — reasoning is the worker's job.
+
+input:
+  # Poll the feed. http_client (input, not the http processor) issues a clean body-less GET — the
+  # http *processor* attaches the pipeline message as a request body, which USGS's CloudFront WAF
+  # rejects as a bad request (403) on a GET. A rate_limit of 1/interval turns this into a poller.
+  # USGS/public APIs 403 without a User-Agent.
+  http_client:
+    url: "${USGS_FEED_URL:https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_hour.geojson}"
+    verb: GET
+    headers:
+      User-Agent: "${USGS_USER_AGENT:redpanda-takehome/0.1 (contact@example.com)}"
+    rate_limit: usgs_poll
+    stream:
+      enabled: false # one whole GeoJSON doc per response, not a line stream
+  processors:
+    # The body is one GeoJSON doc; take its features[] array, then explode into one message each.
+    - mapping: "root = this.features"
+    - unarchive:
+        format: json_array
+
+pipeline:
+  processors:
+    # Filter BEFORE anything downstream. One combined condition (not two chained mappings) — chaining
+    # `root = if .. else this` would resurrect a dropped message because `this` is always the
+    # original input. Drop non-earthquakes and null/sub-threshold magnitudes.
+    - mapping: |
+        root = if this.properties.type != "earthquake" ||
+                  this.properties.mag == null ||
+                  this.properties.mag < ${MAG_THRESHOLD:2.5} { deleted() }
+    # Reshape to a deliberate, clean schema. A mapping that only assigns root.<field> builds a fresh
+    # object (the noisy original fields are dropped). Times go epoch-ms → ISO 8601 here.
+    - mapping: |
+        root.id = this.id
+        root.mag = this.properties.mag
+        root.place = this.properties.place
+        root.time = (this.properties.time / 1000).ts_format("2006-01-02T15:04:05.000Z", "UTC")
+        root.updated = (this.properties.updated / 1000).ts_format("2006-01-02T15:04:05.000Z", "UTC")
+        root.lon = this.geometry.coordinates.0
+        root.lat = this.geometry.coordinates.1
+        root.depth = this.geometry.coordinates.2
+        root.detail = this.properties.detail
+        root.title = this.properties.title
+        root.review_status = this.properties.status # USGS review state (automatic|reviewed)
+    # Dedupe re-polls BEFORE enriching, so a re-poll short-circuits before the per-event detail fetch
+    # below. Key on id + updated: identical re-polls are dropped, but genuine USGS revisions (same id,
+    # new `updated`, revised mag) pass through to enrich and let the downstream store overwrite. The
+    # memory cache is per-process and resets on restart — a restart reprocesses, which the idempotent
+    # UPSERT sink makes harmless.
+    - dedupe:
+        cache: dedupe_cache
+        key: '${! json("id") }-${! json("updated") }'
+    # Enrich the survivors from the per-event detail URL (content the summary feed doesn't hand you):
+    # magnitude type, location/depth precision, which USGS products exist, and — for bigger events —
+    # faulting style (focal mechanism). The branch's request_map stashes the URL in metadata and
+    # empties the request body — a clean body-less GET that dodges USGS's CloudFront
+    # 403-on-GET-with-body. Anything not inline in the single detail response is null (no sub-URL
+    # chasing); a fetch failure degrades every field to null (the `catch`) instead of dead-lettering.
+    - branch:
+        request_map: |
+          meta detail_url = this.detail   # stash the detail URL; the http processor below reads it
+          root = ""                        # empty request body → a clean body-less GET
+        processors:
+          - http:
+              url: '${! meta("detail_url") }'
+              verb: GET
+              headers:
+                User-Agent: "${USGS_USER_AGENT:redpanda-takehome/0.1 (contact@example.com)}"
+              timeout: 10s
+              rate_limit: usgs_detail
+          - catch:
+              - mapping: 'root = {}' # fetch failed → empty detail → every field below resolves to null
+        result_map: |
+          root.mag_type = this.properties.magType.catch(null)
+          root.num_stations = this.properties.nst.catch(null)
+          # USGS's depth uncertainty is `vertical-error`; there is no `depth-error` (deprecated/absent).
+          root.depth_error_km = this.properties.products.get("origin").index(0).properties.get("vertical-error").number().catch(null)
+          root.horizontal_error_km = this.properties.products.get("origin").index(0).properties.get("horizontal-error").number().catch(null)
+          let mk = if this.properties.products.exists("focal-mechanism").catch(false) { "focal-mechanism" } else if this.properties.products.exists("moment-tensor").catch(false) { "moment-tensor" } else { null }
+          root.focal_mechanism = if $mk != null {
+            {
+              "strike": this.properties.products.get($mk).index(0).properties.get("nodal-plane-1-strike").number().catch(null),
+              "dip":    this.properties.products.get($mk).index(0).properties.get("nodal-plane-1-dip").number().catch(null),
+              "rake":   this.properties.products.get($mk).index(0).properties.get("nodal-plane-1-rake").number().catch(null)
+            }
+          } else { null }
+    # Thin data contract: validate the reshaped record against quakes.schema.json. Anything that
+    # doesn't conform (USGS field drift, wrong type, out-of-range coords, a raw epoch that never got
+    # formatted) is flagged errored and diverted to the dead-letter topic below — not shipped to
+    # consumers or dropped silently. This also catches any earlier processing error.
+    - json_schema:
+        schema_path: "file:///connect/quakes.schema.json"
+
+output:
+  # DLQ pattern: errored records (contract violations or processing failures) go to quakes.rejected
+  # for inspection; everything else goes to the main topic.
+  switch:
+    cases:
+      - check: errored()
+        output:
+          redpanda:
+            seed_brokers: ["${REDPANDA_BROKERS:redpanda:9092}"]
+            topic: quakes.rejected
+            key: '${! json("id").catch("unknown") }'
+          # Annotate why it was rejected, so the DLQ is inspectable on its own.
+          processors:
+            - mapping: |
+                root = this
+                root.dlq_reason = error()
+                root.dlq_received_at = now()
+      - output:
+          # Valid records fan out to BOTH the topic (the worker's input) and Postgres (the store,
+          # so a durable 'pending' row exists before the model runs). fan_out retries each output
+          # independently — a Postgres-only failure retries just the SQL write, it does NOT re-produce
+          # to the topic. A persistent failure back-pressures the pipeline; either way the id-keyed
+          # partitioning + idempotent UPSERT make any reprocessing harmless.
+          broker:
+            pattern: fan_out
+            outputs:
+              - redpanda:
+                  seed_brokers: ["${REDPANDA_BROKERS:redpanda:9092}"]
+                  topic: quakes.filtered
+                  key: '${! json("id") }' # partition by event id so revisions stay ordered together
+              - sql_raw:
+                  driver: postgres
+                  dsn: "${POSTGRES_DSN:postgres://quakes:quakes@postgres:5432/quakes?sslmode=disable}"
+                  # UPSERT the event fields only. ON CONFLICT deliberately leaves the model columns
+                  # (brief/is_sequence/confidence/label/status) untouched, so a re-poll refreshes the
+                  # event without clobbering a brief the worker already wrote. ISO strings cast into
+                  # TIMESTAMPTZ (why the reshape converts epoch-ms → ISO).
+                  query: |
+                    INSERT INTO briefs
+                      (id, mag, place, event_time, event_updated, lon, lat, depth, detail, title, review_status,
+                       mag_type, depth_error_km, horizontal_error_km, num_stations, focal_mechanism)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                            $12, $13, $14, $15, $16::jsonb)
+                    ON CONFLICT (id) DO UPDATE SET
+                      mag = EXCLUDED.mag,
+                      place = EXCLUDED.place,
+                      event_time = EXCLUDED.event_time,
+                      event_updated = EXCLUDED.event_updated,
+                      lon = EXCLUDED.lon,
+                      lat = EXCLUDED.lat,
+                      depth = EXCLUDED.depth,
+                      detail = EXCLUDED.detail,
+                      title = EXCLUDED.title,
+                      review_status = EXCLUDED.review_status,
+                      mag_type = EXCLUDED.mag_type,
+                      depth_error_km = EXCLUDED.depth_error_km,
+                      horizontal_error_km = EXCLUDED.horizontal_error_km,
+                      num_stations = EXCLUDED.num_stations,
+                      focal_mechanism = EXCLUDED.focal_mechanism,
+                      updated_at = now()
+                  args_mapping: |
+                    root = [
+                      this.id, this.mag, this.place, this.time, this.updated,
+                      this.lon, this.lat, this.depth, this.detail, this.title, this.review_status,
+                      this.mag_type, this.depth_error_km, this.horizontal_error_km, this.num_stations,
+                      if this.focal_mechanism == null { null } else { this.focal_mechanism.format_json(no_indent: true).string() }
+                    ]
+
+rate_limit_resources:
+  - label: usgs_poll
+    local:
+      count: 1
+      # 15m: all_hour carries each event for ~an hour, so nothing is missed by polling less often;
+      # dedupe-before-enrich already short-circuits re-polls, this just cuts poll churn further.
+      interval: "${POLL_INTERVAL:15m}"
+  # Be polite to USGS when enriching a backlog of events with per-event detail fetches.
+  - label: usgs_detail
+    local:
+      count: 5
+      interval: 1s
+
+cache_resources:
+  - label: dedupe_cache
+    memory:
+      default_ttl: 6h

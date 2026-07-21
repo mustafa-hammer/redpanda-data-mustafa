@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "quakes.filtered record",
+  "description": "Data contract for a reshaped earthquake event. Connect validates every record against this before it reaches the topic; violations are routed to the quakes.rejected dead-letter topic for inspection.",
+  "type": "object",
+  "required": ["id", "mag", "place", "time", "updated", "lon", "lat", "depth", "detail"],
+  "additionalProperties": true,
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "mag": { "type": "number" },
+    "place": { "type": "string" },
+    "time": { "type": "string", "minLength": 1 },
+    "updated": { "type": "string", "minLength": 1 },
+    "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+    "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+    "depth": { "type": "number" },
+    "detail": { "type": "string", "minLength": 1 },
+    "title": { "type": "string" },
+    "review_status": { "type": "string" },
+    "mag_type": { "type": ["string", "null"] },
+    "depth_error_km": { "type": ["number", "null"] },
+    "horizontal_error_km": { "type": ["number", "null"] },
+    "num_stations": { "type": ["integer", "null"] },
+    "focal_mechanism": { "type": ["object", "null"] }
+  }
+}
