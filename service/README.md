@@ -4,6 +4,9 @@ Consumes the `quakes.filtered` topic, reasons over each event, and UPSERTs the r
 Postgres `briefs` table (flipping `status` → `briefed`). A separate read-only FastAPI process serves
 the results.
 
+For the end-to-end data flow and how each stage fits together, see
+[`docs/DETAILS.md`](../docs/DETAILS.md).
+
 - `worker.py` — the consumer loop. Manual offset commit **after** the DB write, so a crash
   reprocesses rather than drops (at-least-once; the UPSERT is idempotent).
 - `reason.py` — `reason(event) -> (RiskBrief, status)`: the route → fetch nearby → LLM → parse →
